@@ -365,6 +365,92 @@ def _infer_dtype(weight_name, default_dtype):
     return "bfloat16"
 
 
+_DTYPE_BYTES = {"float32": 4, "bfloat16": 2, "float16": 2, "int8": 1, "uint8": 1, "float8_e4m3fn": 1}
+
+
+def _classify_op_category(name):
+    lo = name.lower()
+    if "hcom_" in lo or "alltoall" in lo or "allgather" in lo or "allreduce" in lo:
+        return "HCCL Comm"
+    if "flashattention" in lo:
+        return "Attention"
+    if "quantbatchmatmul" in lo or "matmul" in lo or "gemm" in lo:
+        return "GEMM"
+    if "dynamicquant" in lo or "quant" in lo:
+        return "Quant"
+    if "rotary" in lo or "rmsnorm" in lo or "layernorm" in lo or "norm" in lo:
+        return "Norm / RoPE"
+    if "conv" in lo:
+        return "Conv"
+    if any(
+        k in lo
+        for k in (
+            "transdata", "transpose", "permute", "slice", "strided", "concat", "pad",
+            "gather", "scatter", "cast", "tile", "broadcast", "copy", "view", "contiguous",
+            "pack", "unpack", "fill", "zeros", "index", "split",
+        )
+    ):
+        return "Layout / Glue"
+    if any(k in lo for k in ("gelu", "silu", "swiglu", "swish", "mul", "add", "sub", "rsqrt", "exp", "div", "pow", "reduce")):
+        return "Elementwise"
+    return "Other"
+
+
+def _summarize_time_ledger(compute_ops, comm_ops):
+    """Aggregate msprof operator timings by category and detect exposed serial comm."""
+    all_ops = [*compute_ops, *comm_ops]
+    if not all_ops:
+        return {}
+    t0 = min(o["start"] for o in all_ops)
+    t1 = max(o["end"] for o in all_ops)
+    wall_ns = max(1, t1 - t0)
+    ivs = sorted((o["start"], o["end"]) for o in all_ops)
+    merged = []
+    for s, e in ivs:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    busy_ns = sum(e - s for s, e in merged)
+    idle_ns = max(0, wall_ns - busy_ns)
+
+    # Compute time spent in communication ops that do not overlap with any compute op.
+    comp_ivs = sorted((o["start"], o["end"]) for o in compute_ops)
+    comp_merged = []
+    for s, e in comp_ivs:
+        if comp_merged and s <= comp_merged[-1][1]:
+            comp_merged[-1] = (comp_merged[-1][0], max(comp_merged[-1][1], e))
+        else:
+            comp_merged.append((s, e))
+    comm_alone_ns = 0
+    for co in comm_ops:
+        cs, ce = co["start"], co["end"]
+        overlap = 0
+        for ms, me in comp_merged:
+            if me <= cs:
+                continue
+            if ms >= ce:
+                break
+            overlap += min(ce, me) - max(cs, ms)
+        comm_alone_ns += max(0, (ce - cs) - overlap)
+
+    cats = defaultdict(lambda: [0, 0.0])
+    for o in all_ops:
+        cat = _classify_op_category(o["name"])
+        cats[cat][0] += 1
+        cats[cat][1] += (o["end"] - o["start"]) / 1e6
+    return {
+        "wall_ms": round(wall_ns / 1e6, 3),
+        "busy_ms": round(busy_ns / 1e6, 3),
+        "idle_ms": round(idle_ns / 1e6, 3),
+        "comm_alone_ms": round(comm_alone_ns / 1e6, 3),
+        "categories": [
+            {"category": k, "ops": v[0], "ms": round(v[1], 3), "pct": round(v[1] / (wall_ns / 1e6) * 100.0, 2)}
+            for k, v in sorted(cats.items(), key=lambda kv: -kv[1][1])
+        ],
+    }
+
+
 def export_ledger_capture(
     out_dir,
     mem_plan,
@@ -376,19 +462,23 @@ def export_ledger_capture(
     device="Ascend 910B2",
     sms=24,
     default_dtype="",
+    tokens=0,
 ):
     """Write a standard Ledger capture directory from Sibyl plans + optional msprof timings."""
     os.makedirs(out_dir, exist_ok=True)
     regions = []
     for i, w in enumerate(mem_plan["weight_loads"]):
+        dt = _infer_dtype(w["name"], default_dtype)
+        eb = _DTYPE_BYTES.get(dt, 2)
+        elems = max(1, w["bytes"] // eb)
         regions.append(
             {
                 "kind": "weight",
                 "name": w["name"] or f"weight_{i}",
                 "addr": w["addr"],
                 "size": w["bytes"],
-                "shape": [w["bytes"]],
-                "dtype": _infer_dtype(w["name"], default_dtype),
+                "shape": [elems],
+                "dtype": dt,
             }
         )
     for inp in step_plan["inputs"]:
@@ -444,6 +534,12 @@ def export_ledger_capture(
             }
         )
     kernels_out.sort(key=lambda r: r["start"])
+    if kernels_out:
+        m_start = max(1, kernels_out[0]["start"] - 1000)
+        kernels_out.insert(
+            0,
+            {"start": m_start, "end": m_start + 500, "name": A.MARKER, "grid": [1, 1, 1], "stream": 0, "node": 0, "corr": 0},
+        )
 
     with open(os.path.join(out_dir, "nodes-0.jsonl"), "w", encoding="utf-8") as f:
         for rec in nodes_out:
@@ -482,12 +578,22 @@ def export_ledger_capture(
                 f.write(json.dumps(rec) + "\n")
 
     run_meta = {"device": device, "backend": "ascend", "steps": 1, "batch": 1, "sms": sms}
+    if tokens > 0:
+        run_meta["prefill"] = tokens
     with open(os.path.join(out_dir, "run.json"), "w", encoding="utf-8") as f:
         json.dump(run_meta, f, indent=2)
         f.write("\n")
 
 
-def audit_pack(pack_dir, msprof_source=None, export_capture=None, device="Ascend 910B2", sms=24, default_dtype=""):
+def audit_pack(
+    pack_dir,
+    msprof_source=None,
+    export_capture=None,
+    device="Ascend 910B2",
+    sms=24,
+    default_dtype="",
+    tokens=0,
+):
     """Run full liveness and redundancy accounting on a Sibyl recorded rank directory."""
     mem_path = os.path.join(pack_dir, "omni_memory.plan")
     if not os.path.isfile(mem_path):
@@ -517,6 +623,7 @@ def audit_pack(pack_dir, msprof_source=None, export_capture=None, device="Ascend
             device=device,
             sms=sms,
             default_dtype=default_dtype,
+            tokens=tokens,
         )
 
     mem_w = A.Memory([{"kind": "weight", "name": f"w:{i}", "addr": w["addr"], "size": w["bytes"], "idx": i} for i, w in enumerate(mem_plan["weight_loads"])])
@@ -705,6 +812,7 @@ def audit_pack(pack_dir, msprof_source=None, export_capture=None, device="Ascend
             "compute_ms": round(sum(o["end"] - o["start"] for o in compute_ops) / 1e6, 3),
             "comm_ops": len(comm_ops),
             "comm_ms": round(sum(o["end"] - o["start"] for o in comm_ops) / 1e6, 3),
+            "time_breakdown": _summarize_time_ledger(compute_ops, comm_ops),
         },
     }
 
@@ -755,6 +863,18 @@ def format_markdown(summary):
             extra_gb = (item["reads"] - 1) * item["bytes"] / 1e9
             lines.append(f"| `{item['name']}` | {item['reads']} | {_mib(item['bytes']):.2f} | {extra_gb:.2f} |")
 
+    if p.get("time_breakdown"):
+        tb = p["time_breakdown"]
+        lines += [
+            "",
+            f"## Operator Time Breakdown (`wall={tb['wall_ms']:.2f} ms`, `busy={tb['busy_ms']:.2f} ms`, `idle={tb['idle_ms']:.2f} ms`, `serial_comm={tb['comm_alone_ms']:.2f} ms`)",
+            "",
+            "| category | ops | ms/step | % wall |",
+            "|---|---:|---:|---:|",
+        ]
+        for row in tb["categories"]:
+            lines.append(f"| {row['category']} | {row['ops']} | {row['ms']:.3f} | {row['pct']:.1f}% |")
+
     if s["glue_ops"]:
         lines += ["", "## Layout / Glue Kernels", "", "| kind | launches | ms/step |", "|---|---:|---:|"]
         for kind, cnt in sorted(s["glue_ops"].items(), key=lambda kv: (-s["glue_ms"].get(kv[0], 0.0), -kv[1])):
@@ -790,6 +910,7 @@ def main():
     ap.add_argument("--device", default="Ascend 910B2", help="Device name for exported run.json (default: Ascend 910B2)")
     ap.add_argument("--sms", type=int, default=24, help="AI Core count for exported run.json (default: 24)")
     ap.add_argument("--default-dtype", default="", help="Fallback dtype for weight regions (e.g. bfloat16, int8, float32)")
+    ap.add_argument("--tokens", type=int, default=0, help="Active tokens per step (written as prefill in run.json for compute roofline)")
     ap.add_argument("--fail-on-unused", action="store_true", help="Exit 1 if any dead memory regions or unused declarations are found")
     args = ap.parse_args()
 
@@ -800,6 +921,7 @@ def main():
         device=args.device,
         sms=args.sms,
         default_dtype=args.default_dtype,
+        tokens=args.tokens,
     )
     report = format_markdown(summary)
     if args.out:

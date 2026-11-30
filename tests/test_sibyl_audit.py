@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from ledger import analyze, cli, sibyl_audit, transfers
+from ledger import analyze, cli, sibyl_audit, steps, transfers
 from report import section
 
 
@@ -195,3 +195,55 @@ def test_sibyl_audit_preserves_full_step_across_intra_step_gap(tmp_path):
     assert summary["msprof"]["compute_ops"] == 2
     assert summary["msprof"]["comm_ops"] == 1
     assert summary["msprof"]["compute_ms"] == pytest.approx(0.62, abs=1e-3)
+
+
+def test_sibyl_audit_time_breakdown_and_ledger_steps(tmp_path):
+    """sibyl-audit reports operator time breakdown + serial comm, and exported capture works with ledger.steps."""
+    pack, msprof = _write_sibyl_fixture(tmp_path / "tb", include_dead=False)
+    cap = tmp_path / "cap"
+    summary = sibyl_audit.audit_pack(
+        str(pack), msprof_source=str(msprof), export_capture=str(cap), default_dtype="bfloat16", tokens=5056
+    )
+    tb = summary["msprof"]["time_breakdown"]
+    assert tb["comm_alone_ms"] == pytest.approx(0.30, abs=1e-3)
+    cats = {r["category"]: r["ms"] for r in tb["categories"]}
+    assert cats["GEMM"] == pytest.approx(0.50, abs=1e-3)
+    assert cats["HCCL Comm"] == pytest.approx(0.30, abs=1e-3)
+    assert cats["Layout / Glue"] == pytest.approx(0.12, abs=1e-3)
+    md = sibyl_audit.format_markdown(summary)
+    assert "## Operator Time Breakdown" in md
+    assert "serial_comm=0.30 ms" in md
+
+    # Exported capture carries prefill tokens, element-count weight shapes, and a step marker for ledger.steps.
+    run_meta = json.loads((cap / "run.json").read_text())
+    assert run_meta["prefill"] == 5056
+    steps_md = tmp_path / "steps.md"
+    steps.report(str(cap), ceiling=1600.0, out=str(steps_md))
+    assert "GPU busy" in steps_md.read_text()
+
+
+def test_same_kernel_skips_different_activation_buffer_sizes(tmp_path):
+    """Do not flag 'same kernel, same shape' when two modules process vastly different activation sizes."""
+    cap = tmp_path / "cap_act"
+    cap.mkdir()
+    w0, w1, act_big, act_small = 0x10000000, 0x20000000, 0x30000000, 0x40000000
+    regions = [
+        {"kind": "weight", "name": "blocks.0.mlp.fc1.weight", "addr": w0, "size": 4 * 1024 * 1024, "shape": [4 * 1024 * 1024], "dtype": "int8"},
+        {"kind": "weight", "name": "token_refiner.blocks.0.mlp.fc1.weight", "addr": w1, "size": 4 * 1024 * 1024, "shape": [4 * 1024 * 1024], "dtype": "int8"},
+        {"kind": "cache", "name": "act_big", "addr": act_big, "size": 50 * 1024 * 1024, "shape": [50 * 1024 * 1024], "dtype": "uint8"},
+        {"kind": "cache", "name": "act_small", "addr": act_small, "size": 5 * 1024 * 1024, "shape": [5 * 1024 * 1024], "dtype": "uint8"},
+    ]
+    (cap / "regions-0.json").write_text(json.dumps(regions))
+    (cap / "nodes-0.jsonl").write_text(
+        json.dumps({"id": 1, "params": [[0, 16, struct.pack("<2Q", w0, act_big).hex()]]}) + "\n"
+        + json.dumps({"id": 2, "params": [[0, 16, struct.pack("<2Q", w1, act_small).hex()]]}) + "\n"
+    )
+    (cap / "kernels-0.jsonl").write_text(
+        json.dumps({"start": 1_000_000, "end": 4_000_000, "name": "QuantBatchMatmulV3", "grid": [24, 1, 1], "stream": 1, "node": 1, "corr": 1}) + "\n"
+        + json.dumps({"start": 5_000_000, "end": 5_500_000, "name": "QuantBatchMatmulV3", "grid": [24, 1, 1], "stream": 1, "node": 2, "corr": 2}) + "\n"
+    )
+    (cap / "run.json").write_text(json.dumps({"steps": 1, "batch": 1, "prefill": 5056, "sms": 24}))
+    out_md = tmp_path / "analyze.md"
+    analyze.report(str(cap), ceiling=1600.0, steps=1, out=str(out_md), peaks={"int8": 626.0}, sms=24)
+    text = out_md.read_text()
+    assert "None above 15%." in section(text, "Same kernel, same shape, different speed")
