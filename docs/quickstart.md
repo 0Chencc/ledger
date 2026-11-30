@@ -43,6 +43,30 @@ peaks, and caches them in `~/.cache/ledger/ceilings-<device>.json`. Subsequent `
 `ledger steps`, `ledger diff`, `ledger report`, and `ledger perfetto` calls load this cache
 automatically. Use `ledger ceilings --refresh` to re-measure.
 
+### Without the GPU: a VirtualGPU profile
+
+To analyze a capture from a GPU that is not at hand, or from one the benchmarks above cannot run on
+(Ascend), take the ceilings from that GPU's [VirtualGPU](https://github.com/VirtualGPU/VirtualGPU)
+profile. Download the JSON file from its
+[`profiles/`](https://github.com/VirtualGPU/VirtualGPU/tree/main/profiles) directory and run:
+
+```sh
+ledger ceilings --from-profile gb10.json
+```
+
+This needs no GPU. It caches the profile's DRAM read bandwidth and its bf16 MMA rate on all SMs
+under the profile's SKU; pass `--device <name>` if your captures record another name (the `device`
+in their `run.json`). Two things differ from measured ceilings:
+
+- The rates come from microbenchmarks, not from real GEMMs, so they are higher (on GB10:
+  263.6 GB/s and 124.7 TFLOP/s bf16, against about 239 GB/s and 103 TFLOP/s measured here), and
+  every launch reads as further from its ceiling.
+- Profiles list no FP8, NVFP4 or INT8 rates. Unless you pass `--peak-tflops`, launches in those
+  precisions get no compute floor: decode-size ones are judged against the bandwidth ceiling only,
+  and ones that multiply more than 64 rows are left out of the findings.
+
+Reports that use such a cache name the profile on stderr.
+
 ## 4. Profile a vLLM run
 
 ```sh
@@ -190,6 +214,8 @@ ledger ascend-import <msprof PROF_* dir> out \
   --device "Ascend 910B1" --sms 24 --steps 1 --batch 8 --draft-tokens 7
 
 ledger analyze out --ceiling-gbps 1350 --peak-tflops bf16=320,int8=640 --out out/report.md
+# with a VirtualGPU profile of the same NPU model, the ceilings can come from it instead:
+#   ledger ceilings --from-profile ascend910b3.json --device "<the --device given above>"
 ledger transfers out --steps 1 --out out/transfers.md
 ledger perfetto out --ceiling-gbps 1350 --out out/trace.json
 ```

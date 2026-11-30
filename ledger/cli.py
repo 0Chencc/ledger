@@ -84,8 +84,11 @@ def report_ceilings(command, captures, bandwidth, peaks=None):
     if cached is None:
         if required:
             raise SystemExit(f"ledger: no cached ceilings for {device} ({ceilings.cache_path(device)}). "
-                             "Run 'ledger ceilings' on that GPU or pass --ceiling-gbps explicitly.")
+                             "Run 'ledger ceilings' on that GPU, import its VirtualGPU profile with "
+                             "'ledger ceilings --from-profile', or pass --ceiling-gbps explicitly.")
         return bandwidth, peaks
+    if "source" in cached:
+        print(f"ledger: ceilings for {device} are from {cached['source']}", file=sys.stderr)
     if bandwidth is None:
         bandwidth = str(cached["ceiling_gbps"])
     if need_compute:

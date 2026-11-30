@@ -60,7 +60,7 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough (including
 | command | what it does |
 |---|---|
 | `ledger build` | Compile `capture/libledger.so` (and with `--access`, the Compute Sanitizer tracer) against the local CUDA toolkit. |
-| `ledger ceilings` | Measure and cache GPU DRAM read bandwidth (`bench/bwtest.cu`) and GEMM TFLOP/s (`bench/flops.py`). |
+| `ledger ceilings` | Measure and cache GPU DRAM read bandwidth (`bench/bwtest.cu`) and GEMM TFLOP/s (`bench/flops.py`), or take them from a [VirtualGPU](https://github.com/VirtualGPU/VirtualGPU) profile with `--from-profile` when the GPU is not at hand. |
 | `ledger profile` | Capture a vLLM run under CUPTI and write `<out>/report.md` (`analyze` + `steps`) and `<out>/trace.json`. |
 | `ledger report` | Re-generate the combined `analyze` + `steps` Markdown report from an existing capture directory. |
 | `ledger analyze` | Per-launch bandwidth, compute floor, same-kernel/same-shape splits, repeated reads, underfilled grids, and top `## Findings`. |

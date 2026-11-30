@@ -102,3 +102,43 @@ def test_cli_diff_gate_uses_cached_ceiling_and_exits_nonzero(captures, tmp_path,
         )
     assert exc.value.code == 1
     assert "Failed" in section(out.read_text(), "Gate")
+
+
+def test_cli_ceilings_from_virtualgpu_profile(captures, tmp_path, monkeypatch, capsys):
+    """ledger ceilings --from-profile caches a VirtualGPU profile's rates, and analyze then uses them."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    curve = [{"tflops_per_sm": {"value": rate}} for rate in (1.2, 2.5)]
+    profile = tmp_path / "gb10.json"
+    profile.write_text(json.dumps({
+        "identity": {"sku": "NVIDIA GB10"},
+        "provenance": {"profile_revision": "0.22.0"},
+        "specs": {"sm_count": 48},
+        "measured": {
+            "memory": {"dram_bw_read_gbps": {"value": 264}},
+            "compute": {"mma_tflops_per_sm_by_warps": {
+                "mma.sync:f16:f16:f32:16x8x16": curve,
+                "mma.sync:bf16:bf16:f32:16x8x16": curve,
+            }},
+        },
+    }))
+
+    _run_cli(monkeypatch, "ceilings", "--from-profile", str(profile))
+    cached = ceilings.load("NVIDIA GB10")
+    assert (cached["ceiling_gbps"], cached["peak_tflops"]) == (264, {"bf16": 120.0})
+
+    out = tmp_path / "analyze.md"
+    _run_cli(monkeypatch, "analyze", str(captures / "decode-q38"), "--out", str(out))
+    assert "Bandwidth ceiling 264 GB/s." in out.read_text()
+    assert "VirtualGPU profile gb10.json, revision 0.22.0" in capsys.readouterr().err
+
+
+def test_cli_ceilings_from_profile_rejects_other_json(tmp_path, monkeypatch):
+    """A JSON file that is not a VirtualGPU profile is reported, and nothing is cached."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    other = tmp_path / "other.json"
+    other.write_text("{}")
+
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, "ceilings", "--from-profile", str(other), "--device", "Ascend 910B")
+    assert "VirtualGPU profile" in str(exc.value)
+    assert ceilings.load("Ascend 910B") is None

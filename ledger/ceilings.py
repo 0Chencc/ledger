@@ -51,6 +51,9 @@ def cache_path(device):
     return cache_dir() / f"ceilings-{name}.json"
 
 
+PRECISIONS = {"bf16", "fp8", "fp4", "int8"}
+
+
 def positive(value):
     return type(value) in (float, int) and 0 < value < math.inf
 
@@ -63,7 +66,7 @@ def valid_ceiling(data, device):
         positive(data.get("ceiling_gbps"))
         and isinstance(peaks, dict)
         and bool(peaks)
-        and all(key in {"bf16", "fp8", "fp4", "int8"} and positive(value) for key, value in peaks.items())
+        and all(key in PRECISIONS and positive(value) for key, value in peaks.items())
     )
 
 
@@ -102,6 +105,28 @@ def parse_measurements(device, bandwidth, compute):
     except (ValueError, IndexError):
         pass
     raise SystemExit("ledger: could not read valid bandwidth and compute ceilings from the benchmarks.")
+
+
+def from_profile(path, device=None):
+    """Ceilings from a VirtualGPU profile, for a GPU that is not at hand or that the benchmarks here
+    cannot run on: its DRAM read bandwidth and, per precision it lists, its best MMA rate on all SMs.
+    These are microbenchmark rates, so they sit above what `measure` gets from real GEMMs."""
+    try:
+        profile = json.loads(Path(path).read_text())
+        measured, sms = profile["measured"], profile["specs"]["sm_count"]
+        peaks = {key.split(":")[1]: round(max(point["tflops_per_sm"]["value"] for point in curve) * sms, 1)
+                 for key, curve in measured["compute"]["mma_tflops_per_sm_by_warps"].items()}
+        result = {"device": device or profile["identity"]["sku"],
+                  "ceiling_gbps": measured["memory"]["dram_bw_read_gbps"]["value"],
+                  "peak_tflops": {key: peak for key, peak in peaks.items() if key in PRECISIONS},
+                  "source": f"VirtualGPU profile {Path(path).name}, revision "
+                            f"{profile['provenance']['profile_revision']}"}
+    except (OSError, ValueError, LookupError, TypeError) as error:
+        raise SystemExit(f"ledger: cannot read a VirtualGPU profile from {path}: {error!r}") from error
+    if not valid_ceiling(result, result["device"]):
+        raise SystemExit(f"ledger: {path} has no usable DRAM read bandwidth and MMA rates.")
+    save(result)
+    return result
 
 
 def other_gpu_processes():
@@ -144,8 +169,17 @@ def peak_argument(peaks):
 def main(args):
     parser = argparse.ArgumentParser(prog="ledger ceilings", description=__doc__)
     parser.add_argument("--refresh", action="store_true", help="measure again even if a cache exists")
+    parser.add_argument("--from-profile", metavar="JSON",
+                        help="cache the ceilings from a VirtualGPU profile instead of measuring; needs no GPU")
+    parser.add_argument("--device", help="with --from-profile, the GPU name the captures record "
+                                         "(default: the profile's SKU)")
     opts = parser.parse_args(args)
-    device = cuda_device().name
-    result = (None if opts.refresh else load(device)) or measure(device)
-    print(f"{device}: {result['ceiling_gbps']:g} GB/s, {peak_argument(result['peak_tflops'])} TFLOP/s")
+    if opts.from_profile:
+        result = from_profile(opts.from_profile, opts.device)
+        device = result["device"]
+    else:
+        device = cuda_device().name
+        result = (None if opts.refresh else load(device)) or measure(device)
+    print(f"{device}: {result['ceiling_gbps']:g} GB/s, {peak_argument(result['peak_tflops'])} TFLOP/s"
+          + (f" ({result['source']})" if "source" in result else ""))
     print(cache_path(device))

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `ledger ceilings --from-profile <VirtualGPU profile JSON> [--device <name>]` caches the bandwidth
+  and bf16 compute ceilings from a VirtualGPU GPU profile, so captures can be analyzed without the
+  GPU (and Ascend captures without hand-entered ceilings).
+
 ## 0.1.0
 
 Initial release of Ledger: per-launch accounting for LLM inference on GPUs.
