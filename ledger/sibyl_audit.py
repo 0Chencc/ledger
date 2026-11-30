@@ -603,6 +603,23 @@ def audit_pack(pack_dir, msprof_source=None, export_capture=None, device="Ascend
         if any(_overlap(s0, sl, r0, rl) for r0, rl in live_ranges):
             live_s.add(is_)
 
+    # Propagate liveness across contiguous mapped VMM segments: expandable_segments tensors can span
+    # adjacent 2 MiB MAP slabs while kernel arguments only carry the base pointer in the first slab.
+    order = sorted(range(len(mem_plan["maps"])), key=lambda i: mem_plan["maps"][i]["addr"])
+    pos = 0
+    while pos < len(order):
+        end = pos + 1
+        seg_live = order[pos] in live_s
+        seg_hi = mem_plan["maps"][order[pos]]["addr"] + mem_plan["maps"][order[pos]]["bytes"]
+        while end < len(order) and mem_plan["maps"][order[end]]["addr"] <= seg_hi:
+            if order[end] in live_s:
+                seg_live = True
+            seg_hi = max(seg_hi, mem_plan["maps"][order[end]]["addr"] + mem_plan["maps"][order[end]]["bytes"])
+            end += 1
+        if seg_live:
+            live_s.update(order[pos:end])
+        pos = end
+
     all_handles = {**step_plan["functions"], **step_plan["entries"]}
     used_bins = {all_handles[fid]["binary"] for fid in used_handles if fid in all_handles}
 
