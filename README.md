@@ -9,7 +9,7 @@ kernel node of every CUDA graph), resolves its pointer arguments against the eng
 (weights, KV and recurrent-state caches), compares each launch against measured hardware ceilings,
 and can trace byte-level reads, writes, and dead stores across launches.
 
-Ledger is part of the [sec4si](https://sec4.si) research ecosystem.
+Ledger is a research project of [VirtualGPU](https://virtualgpu.site/) and [sec4si](https://sec4.si).
 
 ## Findings on DGX Spark (GB10)
 
