@@ -27,9 +27,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/sec4si/ledger"
-Repository = "https://github.com/sec4si/ledger"
-Issues = "https://github.com/sec4si/ledger/issues"
+Homepage = "https://github.com/VirtualGPU/ledger"
+Repository = "https://github.com/VirtualGPU/ledger"
+Issues = "https://github.com/VirtualGPU/ledger/issues"
 
 [project.optional-dependencies]
 dataflow = ["numpy"]
